@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin"
-import type { History, Request } from "./types.js"
+import type { Request } from "./types.js"
 import { confirmation, record } from "./types.js"
 import { Store, type Snapshot } from "./store.js"
 import { RecentJournal, type AdmittedUser } from "./recent.js"
@@ -8,6 +8,9 @@ import { denied, renderSkill } from "./skills.js"
 export default Plugin.define({
   id: "opencode-skill-pin",
   async setup(ctx) {
+    // Prompt size in tokens at which a session's pinned block freezes; the variable is for tests.
+    const override = Number(process.env.SKILL_PIN_FREEZE_TOKENS || NaN)
+    const limit = Number.isFinite(override) ? override : 80_000
     const store = new Store(ctx.storage)
     const journal = new RecentJournal(ctx.storage)
     // Serialize same-session journal updates, not independent sessions or individual tools.
@@ -20,9 +23,10 @@ export default Plugin.define({
       })
     }
 
-    // Pinning depends only on a completed skill call. A skill activated mid-epoch keeps its full
-    // result in history until the next checkpoint pins it; only a reload of a skill that this epoch
-    // already pins with the same text is shortened. Either way the stored result never changes later.
+    // Pinning depends only on a completed skill call. While a session is small, the result is
+    // shortened and the skill joins the block on the next request. In a frozen session it keeps its
+    // full result until the next checkpoint pins it; only a reload of a skill that the block already
+    // holds with the same text is shortened. Either way the stored result never changes later.
     let warned = false
     await ctx.tool.hook("execute.after", async (event) => {
       if (
@@ -34,10 +38,13 @@ export default Plugin.define({
         return
       const id = event.input.id
       await store.activate(event.sessionID, id, "tool")
-      const frozen = (await store.snapshot(event.sessionID))?.skills.find((skill) => skill.id === id)
-      if (!frozen) return
-      const current = (await ctx.skill.list()).data.find((skill) => skill.id === id)
-      if (current?.content !== frozen.content) return
+      if (!(await store.frozen(event.sessionID))) await store.addPending(event.sessionID, id)
+      else {
+        const pinned = (await store.snapshot(event.sessionID))?.skills.find((skill) => skill.id === id)
+        if (!pinned) return
+        const current = (await ctx.skill.list()).data.find((skill) => skill.id === id)
+        if (current?.content !== pinned.content) return
+      }
       const text = confirmation(id)
       const loaded = contentText(event.result.content)
       const output = replaceText(event.result.output, loaded, text)
@@ -94,15 +101,7 @@ export default Plugin.define({
       if (!controller.signal.aborted) console.error("opencode-skill-pin: admission events stopped", error)
     })
 
-    // The pinned block precedes the whole history in the prompt cache, so it is rendered once per
-    // epoch (session start or checkpoint) and replayed verbatim until the next checkpoint. Skill
-    // edits, new activations, and permission changes take effect when the cache resets anyway.
-    const freeze = async (event: Request, history: History): Promise<Snapshot> => {
-      const epoch =
-        history.find((message) => message.type === "compaction" && message.status === "completed")?.id ??
-        "root"
-      const previous = await store.snapshot(event.sessionID)
-      if (previous?.epoch === epoch) return previous
+    const render = async (event: Request, epoch: string, previous?: Snapshot): Promise<Snapshot> => {
       const [active, catalog, agent, session] = await Promise.all([
         store.active(event.sessionID),
         ctx.skill.list(),
@@ -132,13 +131,14 @@ export default Plugin.define({
             "</pinned_skills>",
           ].join("\n\n")
         : ""
-      const snapshot = { epoch, skills, text }
-      await store.freeze(event.sessionID, snapshot)
-      return snapshot
+      return { epoch, skills, text }
     }
 
-    // Every request of an epoch, including compaction and keep-alive requests, gets the same system
-    // block and the same rewrite of each history message, so the provider's prompt cache stays valid.
+    // The pinned block precedes the whole history in the prompt cache, so changing it rewrites the
+    // cache for the entire session. While the session is small that is cheap, and the block follows
+    // every activation and skill edit. Once it reaches the limit, the session is frozen for good: the
+    // block is replayed verbatim and rebuilt only at checkpoints, when the cache resets anyway.
+    // Compaction and keep-alive requests get the same block, so they reuse the cache too.
     const prepare = (event: Request) =>
       serialized(event.sessionID, async () => {
         const history = await ctx.session.context({ sessionID: event.sessionID })
@@ -153,11 +153,38 @@ export default Plugin.define({
           }
         }
 
-        const snapshot = await freeze(event, history)
-        const frozen = new Map(snapshot.skills.map((skill) => [skill.id, skill.content.trim()]))
-        const pinned = (id: string, text: string) => {
-          const content = frozen.get(id)
-          return content !== undefined && text.includes(content)
+        const epoch =
+          history.find((message) => message.type === "compaction" && message.status === "completed")?.id ??
+          "root"
+        const [frozen, previous, pending] = await Promise.all([
+          store.frozen(event.sessionID),
+          store.snapshot(event.sessionID),
+          store.pending(event.sessionID),
+        ])
+        let snapshot = previous
+        if (!frozen || !previous || previous.epoch !== epoch || pending.length) {
+          const next = await render(event, epoch, previous)
+          if (next.epoch !== previous?.epoch || next.text !== previous.text) {
+            snapshot = next
+            await store.saveSnapshot(event.sessionID, next)
+          }
+          await store.clearPending(event.sessionID, pending)
+        }
+        const block = snapshot!
+
+        // A history copy is shortened only while the block holds that skill. The choice is made
+        // the first time a message is sent and kept for the epoch, so later edits never rewrite it.
+        const contents = new Map(block.skills.map((skill) => [skill.id, skill.content.trim()]))
+        const decisions = await store.decisions(event.sessionID, epoch)
+        let decided = false
+        const shorten = (messageID: string, index: number, id: string, text: string) => {
+          const list = (decisions[messageID] ??= [])
+          if (typeof list[index] !== "boolean") {
+            const content = contents.get(id)
+            list[index] = content !== undefined && (!frozen || text.includes(content))
+            decided = true
+          }
+          return list[index]
         }
 
         event.messages = event.messages.map((message) => {
@@ -167,12 +194,16 @@ export default Plugin.define({
             const loaded = (original.skills ?? []).filter((skill) => skill.text !== undefined)
             return mapText(message, (text, index) => {
               const skill = loaded[index]
-              return skill && text === skill.text && pinned(skill.id, text) ? confirmation(skill.id) : text
+              return skill && text === skill.text && shorten(original.id, index, skill.id, text)
+                ? confirmation(skill.id)
+                : text
             })
           }
           if (original.type === "skill") {
             return mapText(message, (text) =>
-              text === original.text && pinned(original.skill, text) ? confirmation(original.skill) : text,
+              text === original.text && shorten(original.id, 0, original.skill, text)
+                ? confirmation(original.skill)
+                : text,
             )
           }
           if (
@@ -181,7 +212,7 @@ export default Plugin.define({
             typeof original.metadata?.recent === "string"
           ) {
             const recent = original.metadata.recent
-            const cleaned = journal.clean(recent, original.metadata.keepID, spans, new Set(frozen.keys()))
+            const cleaned = journal.clean(recent, original.metadata.keepID, spans, new Set(contents.keys()))
             if (cleaned === recent) return message
             const suffix = `<recent-context>\n${recent}\n</recent-context>\n</conversation-checkpoint>`
             return mapText(message, (text) =>
@@ -194,8 +225,10 @@ export default Plugin.define({
           return message
         })
 
+        if (decided) await store.saveDecisions(event.sessionID, epoch, decisions)
         await journal.remember(event.sessionID, history, spans)
-        if (snapshot.text) event.system.push({ type: "text", text: snapshot.text })
+        if (block.text) event.system.push({ type: "text", text: block.text })
+        if (!frozen && size(event) >= limit) await store.freeze(event.sessionID)
       })
 
     await ctx.session.hook("context", prepare)
@@ -210,6 +243,12 @@ export default Plugin.define({
     }
   },
 })
+
+/** Rough size in tokens (about four characters each). Tool definitions stay cached and are not counted. */
+function size(event: Request) {
+  const system = event.system.reduce((sum, part) => sum + part.text.length, 0)
+  return (system + JSON.stringify(event.messages.map((message) => message.content)).length) / 4
+}
 
 function mapText<Message extends Request["messages"][number]>(
   message: Message,

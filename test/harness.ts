@@ -13,7 +13,10 @@ const sdk = JSON.parse(await readFile(path.resolve("node_modules/@opencode/sdk/p
   version: string
 }
 
-export async function harness(options: { auto?: boolean } = {}) {
+/** `freeze` overrides the prompt size in tokens at which sessions freeze their pinned block. */
+export async function harness(options: { auto?: boolean; freeze?: number } = {}) {
+  if (options.freeze === undefined) delete process.env.SKILL_PIN_FREEZE_TOKENS
+  else process.env.SKILL_PIN_FREEZE_TOKENS = String(options.freeze)
   const root = await mkdtemp(path.join(process.env.SKILL_PIN_TEST_ROOT!, "case-"))
   const workspace = path.join(root, "workspace")
   const config = path.join(root, "config")

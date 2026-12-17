@@ -142,7 +142,7 @@ export default {id: "installed-fixture", async setup(ctx) {
           ],
         }),
       )
-      const env = {
+      const env: Record<string, string | undefined> = {
         ...process.env,
         OPENCODE_DB: path.join(root, "opencode.db"),
         OPENCODE_TEST_HOME: root,
@@ -157,6 +157,7 @@ export default {id: "installed-fixture", async setup(ctx) {
         XDG_CACHE_HOME: path.join(root, "cache"),
         XDG_STATE_HOME: path.join(root, "state"),
       }
+      delete env.SKILL_PIN_FREEZE_TOKENS
       const start = async () => {
         const child = Bun.spawn([executable!, "serve", "--hostname", "127.0.0.1", "--port", "0"], {
           cwd: workspace,
@@ -265,9 +266,9 @@ export default {id: "installed-fixture", async setup(ctx) {
         expect(installed?.source.type).toBe(install === "git" ? "package" : "local")
         expect(installed?.state.status).toBe("active")
         if (installed?.source.type === "package") expect(installed.source.target).toBe(plugin)
-        // Mid-epoch activations stay in history; the pinned block changes only at a checkpoint.
-        expect(systemText(provider.primary(session.id).at(-1)!)).not.toContain("<pinned_skills>")
-        expect(historyText(provider.primary(session.id).at(-1)!)).toContain(body)
+        expect(systemText(provider.primary(session.id).at(-1)!)).toContain(body)
+        expect(systemText(provider.primary(session.id).at(-1)!)).toContain("<pinned_skills>")
+        expect(historyText(provider.primary(session.id).at(-1)!)).not.toContain(body)
         await prompt("Also attach @manual.", [{ id: "manual" }])
         for (let i = 0; i < 2; i++) {
           await client.session.compact({ sessionID: session.id })

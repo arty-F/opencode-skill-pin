@@ -32,7 +32,7 @@ function validToolPairs(request: Captured) {
 }
 
 test("a tool activation keeps the full text in history and is pinned from the next checkpoint", async () => {
-  const h = await harness()
+  const h = await harness({ freeze: 0 })
   try {
     const session = await h.create()
     await h.prompt(session.id, "An earlier exchange to retain a recent tail.")
@@ -61,7 +61,7 @@ test("a tool activation keeps the full text in history and is pinned from the ne
 })
 
 test("activation does not depend on the skill tool's result shape", async () => {
-  const h = await harness()
+  const h = await harness({ freeze: 0 })
   try {
     const session = await h.create()
     await h.prompt(session.id, "Load the plugin context.")
@@ -107,7 +107,7 @@ test("activation does not depend on the skill tool's result shape", async () => 
 })
 
 test("parallel/repeated activations keep the prefix stable and are pinned once", async () => {
-  const h = await harness()
+  const h = await harness({ freeze: 0 })
   try {
     const session = await h.create()
     h.provider.enqueue(
@@ -141,7 +141,7 @@ test("parallel/repeated activations keep the prefix stable and are pinned once",
 })
 
 test("an @skill in the first message is pinned at once and stays stable through tool steps", async () => {
-  const h = await harness()
+  const h = await harness({ freeze: 0 })
   try {
     const session = await h.create()
     h.provider.enqueue(
@@ -162,7 +162,7 @@ test("an @skill in the first message is pinned at once and stays stable through 
 })
 
 test("a mid-epoch @skill is pinned after compaction and removed from retained checkpoint text", async () => {
-  const h = await harness()
+  const h = await harness({ freeze: 0 })
   try {
     const session = await h.create()
     await h.prompt(session.id, "An earlier exchange to retain a recent tail.")
@@ -216,7 +216,7 @@ test("a user quotation identical to a skill remains intact before and after comp
 })
 
 test("skill file edits do not change the current epoch's prompt and apply after compaction", async () => {
-  const h = await harness()
+  const h = await harness({ freeze: 0 })
   try {
     const session = await h.create()
     await h.prompt(session.id, "Apply @alpha.", [{ id: "alpha" }])
@@ -272,7 +272,7 @@ test("independent sessions never inherit another session's pinned skills", async
 })
 
 test("failed tool activations are not pinned; explicit @skill follows native user semantics", async () => {
-  const h = await harness()
+  const h = await harness({ freeze: 0 })
   try {
     const session = await h.create()
     await h.host.sessions.update({
@@ -299,7 +299,7 @@ test("failed tool activations are not pinned; explicit @skill follows native use
 })
 
 test("deny rules for model-activated pins apply at the next checkpoint without forgetting IDs", async () => {
-  const h = await harness()
+  const h = await harness({ freeze: 0 })
   try {
     const session = await h.create()
     h.provider.enqueue(session.id, { calls: [{ name: "skill", input: { id: "alpha" } }] })
@@ -348,7 +348,7 @@ test("automatic compaction before the first working request cannot lose a new @s
 })
 
 test("registry overrides, unavailable skills, and virtual paths are resolved at each checkpoint", async () => {
-  const h = await harness()
+  const h = await harness({ freeze: 0 })
   try {
     const session = await h.create()
     await h.prompt(session.id, "Attach alpha.", [{ id: "alpha" }])
@@ -388,7 +388,7 @@ test("registry overrides, unavailable skills, and virtual paths are resolved at 
 })
 
 test("long skills are pinned in full after the next checkpoint", async () => {
-  const h = await harness()
+  const h = await harness({ freeze: 0 })
   try {
     const large = `LARGE_SKILL_BEGIN\n${"Every detailed instruction must survive.\n".repeat(3000)}LARGE_SKILL_END`
     await h.writeSkill("large", large)
@@ -408,7 +408,7 @@ test("long skills are pinned in full after the next checkpoint", async () => {
 })
 
 test("native project source precedence and hidden descriptions retain normal discovery behavior", async () => {
-  const h = await harness()
+  const h = await harness({ freeze: 0 })
   try {
     const global = path.join(h.config, "skills", "alpha")
     await mkdir(global, { recursive: true })
@@ -459,6 +459,149 @@ test("a rejected @skill admission does not leave a phantom activation", async ()
     ).rejects.toBeDefined()
     await h.prompt(session.id, "Proceed without those attachments.")
     expect(systemText(h.provider.primary(session.id).at(-1)!)).not.toContain(ALPHA)
+  } finally {
+    await h.close()
+  }
+})
+
+test("while small, a tool activation pins the full text on the tool continuation", async () => {
+  const h = await harness()
+  try {
+    const session = await h.create()
+    h.provider.enqueue(
+      session.id,
+      {
+        calls: [
+          { name: "skill", input: { id: "alpha" } },
+          { name: "skill", input: { id: "beta" } },
+          { name: "skill", input: { id: "alpha" } },
+        ],
+      },
+      { calls: [{ name: "fixture_tick", input: {} }] },
+    )
+    await h.prompt(session.id, "Use alpha and beta.")
+    const requests = h.provider.primary(session.id)
+    expect(requests).toHaveLength(3)
+    expect(systemText(requests[0])).not.toContain(ALPHA)
+    for (const request of requests.slice(1)) {
+      pinned(request)
+      pinned(request, BETA)
+      validToolPairs(request)
+    }
+    expect(historyText(requests[1])).toContain('Skill "alpha" activated.')
+    extends_(requests[1], requests[2])
+    expect(systemText(requests[1])).toContain("reference.txt")
+    expect(JSON.stringify(requests[1].body)).not.toContain("SUPPORTING_FILE_CONTENT_MUST_NOT_BE_LOADED")
+  } finally {
+    await h.close()
+  }
+})
+
+test("while small, skill edits appear on the next tool continuation", async () => {
+  const h = await harness()
+  try {
+    const session = await h.create()
+    const updated = "UPDATED_ALPHA_BEGIN\nUse the new complete instructions.\nUPDATED_ALPHA_END"
+    h.tick(() => h.updateSkill("alpha", updated))
+    h.provider.enqueue(
+      session.id,
+      { calls: [{ name: "skill", input: { id: "alpha" } }] },
+      { calls: [{ name: "fixture_tick", input: {} }] },
+      { calls: [{ name: "skill", input: { id: "alpha" } }] },
+    )
+    await h.prompt(session.id, "Run the update sequence.")
+    const requests = h.provider.primary(session.id)
+    expect(requests).toHaveLength(4)
+    pinned(requests[1])
+    for (const request of requests.slice(2)) {
+      pinned(request, updated)
+      expect(JSON.stringify(request.body)).not.toContain(ALPHA)
+    }
+  } finally {
+    await h.close()
+  }
+})
+
+test("while small, deny rules suspend model-activated pins without forgetting their IDs", async () => {
+  const h = await harness()
+  try {
+    const session = await h.create()
+    h.provider.enqueue(session.id, { calls: [{ name: "skill", input: { id: "alpha" } }] })
+    await h.prompt(session.id, "Activate alpha.")
+    await h.host.sessions.update({
+      sessionID: session.id,
+      permissions: [{ action: "skill", resource: "alpha", effect: "deny" }],
+    })
+    await h.prompt(session.id, "Continue with deny.")
+    expect(systemText(h.provider.primary(session.id).at(-1)!)).not.toContain(ALPHA)
+    await h.host.sessions.update({ sessionID: session.id, permissions: [] })
+    await h.prompt(session.id, "Continue after restoring permission.")
+    pinned(h.provider.primary(session.id).at(-1)!)
+  } finally {
+    await h.close()
+  }
+})
+
+test("while small, long skills are pinned in full before native tool-output truncation", async () => {
+  const h = await harness()
+  try {
+    const large = `LARGE_SKILL_BEGIN\n${"Every detailed instruction must survive.\n".repeat(3000)}LARGE_SKILL_END`
+    await h.writeSkill("large", large)
+    const session = await h.create()
+    h.provider.enqueue(session.id, { calls: [{ name: "skill", input: { id: "large" } }] })
+    await h.prompt(session.id, "Activate the long skill.")
+    const request = h.provider.primary(session.id).at(-1)!
+    pinned(request, large)
+    expect(historyText(request)).toContain('Skill "large" activated.')
+    expect(historyText(request)).not.toContain("truncated")
+  } finally {
+    await h.close()
+  }
+})
+
+test("after the size limit the block freezes for good and changes only at checkpoints", async () => {
+  const h = await harness({ freeze: 20000 })
+  try {
+    const session = await h.create()
+    await h.prompt(session.id, "An earlier exchange to retain a recent tail.")
+    await h.prompt(session.id, "Apply @alpha.", [{ id: "alpha" }])
+    pinned(h.provider.primary(session.id).at(-1)!)
+    const updated = "UPDATED_ALPHA_BEGIN\nUse the new complete instructions.\nUPDATED_ALPHA_END"
+    await h.updateSkill("alpha", updated)
+    await h.prompt(session.id, "Continue while small.")
+    pinned(h.provider.primary(session.id).at(-1)!, updated)
+    expect(JSON.stringify(h.provider.primary(session.id).at(-1)!.body)).not.toContain(ALPHA)
+
+    await h.prompt(session.id, `Large input:\n${"Filler line to grow the prompt.\n".repeat(3000)}`)
+    const crossing = h.provider.primary(session.id).length - 1
+    const second = "SECOND_ALPHA_BEGIN\nInstructions edited after the limit.\nSECOND_ALPHA_END"
+    await h.updateSkill("alpha", second)
+    h.provider.enqueue(session.id, { calls: [{ name: "skill", input: { id: "beta" } }] })
+    await h.prompt(session.id, "Load beta after the limit.")
+    const large = h.provider.primary(session.id).slice(crossing)
+    expect(large.length).toBe(3)
+    // The earlier @alpha copy keeps its confirmation although its text no longer matches the block.
+    cacheSafe(large)
+    for (const request of large) {
+      pinned(request, updated)
+      expect(JSON.stringify(request.body)).not.toContain("SECOND_ALPHA_BEGIN")
+    }
+    expect(historyText(large.at(-1)!)).toContain(BETA)
+
+    await h.compact(session.id)
+    extends_(large.at(-1)!, h.provider.requests.filter((request) => request.kind === "compaction").at(-1)!)
+    await h.prompt(session.id, "Continue after the checkpoint.")
+    const after = h.provider.primary(session.id).at(-1)!
+    expect(count(systemText(after), second)).toBe(1)
+    expect(count(systemText(after), BETA)).toBe(1)
+    expect(systemText(after)).not.toContain(updated)
+
+    // The checkpoint made the context small again, but the session stays frozen.
+    const third = "THIRD_ALPHA_BEGIN\nInstructions edited after the checkpoint.\nTHIRD_ALPHA_END"
+    await h.updateSkill("alpha", third)
+    await h.prompt(session.id, "Continue frozen.")
+    extends_(after, h.provider.primary(session.id).at(-1)!)
+    expect(JSON.stringify(h.provider.primary(session.id).at(-1)!.body)).not.toContain("THIRD_ALPHA_BEGIN")
   } finally {
     await h.close()
   }
