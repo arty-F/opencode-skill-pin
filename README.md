@@ -1,26 +1,9 @@
 # OpenCode Skill Pin
 
 Keep activated skills in a **separate system block**, intact across compaction
-and session restarts. For **OpenCode 2.3.2** (also tested with 2.2.5).
+and session restarts. For **OpenCode 2.5.1** (also tested with 2.3.2).
 
 ## Context layout
-
-After a skill is activated:
-
-```text
-Without plugin                     With Skill Pin
-──────────────────────────────     ──────────────────────────────
-SYSTEM                             SYSTEM
-  OpenCode + AGENTS.md                OpenCode + AGENTS.md
-  Skill catalog (descriptions)        Skill catalog (descriptions)
-                                     <pinned_skills>
-                                       Full skill instructions
-                                     </pinned_skills>
-HISTORY                            HISTORY
-  User task                          User task
-  skill → full instructions          skill → short confirmation
-  Conversation                       Conversation
-```
 
 After compaction:
 
@@ -41,8 +24,19 @@ HISTORY                            HISTORY
 ```
 
 Only successfully activated skills are pinned: automatic `skill` calls and
-explicit `@skill` attachments. One copy per ID, refreshed from OpenCode's current
-catalog on every working request, including tool continuations.
+explicit `@skill` attachments. One copy per ID.
+
+**Prompt cache.** The pinned block precedes the whole history, so any change to it
+would rewrite the provider's prompt cache for the entire session. The block is
+therefore frozen per epoch, from session start or a checkpoint to the next checkpoint:
+
+- A skill activated mid-epoch stays in history as its normal full result and is
+  pinned from the next compaction on. An `@skill` in a session's first message is
+  pinned at once.
+- Edits to `SKILL.md` or its folder, catalog overrides, and permission changes
+  take effect at the next compaction, when the cache resets anyway.
+- Compaction and keep-alive requests get the same block as working requests, so
+  they reuse the cache too.
 
 ## Install
 
@@ -60,9 +54,10 @@ Activate skills normally.
 
 For global installation: `opencode plugin add github:arty-F/opencode-skill-pin`.
 
-**Scope:** verified with 2.2.5 and 2.3.2 summary compaction. Install before activation;
+**Scope:** verified with 2.3.2 and 2.5.1 summary compaction. Install before activation;
 previously lost activations cannot be recovered. Pins consume context space.
-File edits appear after OpenCode refreshes its catalog.
+Skills longer than OpenCode's tool output limit (2000 lines / 50 KB) are truncated
+in history until the next compaction pins them in full.
 
 ## Development
 

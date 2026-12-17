@@ -42,7 +42,7 @@ for (const install of ["packed", "git"] as const)
           [
             "tar",
             "-xzf",
-            path.join(root, "opencode-skill-pin-0.1.0.tgz"),
+            path.join(root, "opencode-skill-pin-0.2.0.tgz"),
             "--strip-components=1",
             "-C",
             plugin,
@@ -265,8 +265,9 @@ export default {id: "installed-fixture", async setup(ctx) {
         expect(installed?.source.type).toBe(install === "git" ? "package" : "local")
         expect(installed?.state.status).toBe("active")
         if (installed?.source.type === "package") expect(installed.source.target).toBe(plugin)
-        expect(systemText(provider.primary(session.id).at(-1)!)).toContain(body)
-        expect(systemText(provider.primary(session.id).at(-1)!)).toContain("<pinned_skills>")
+        // Mid-epoch activations stay in history; the pinned block changes only at a checkpoint.
+        expect(systemText(provider.primary(session.id).at(-1)!)).not.toContain("<pinned_skills>")
+        expect(historyText(provider.primary(session.id).at(-1)!)).toContain(body)
         await prompt("Also attach @manual.", [{ id: "manual" }])
         for (let i = 0; i < 2; i++) {
           await client.session.compact({ sessionID: session.id })

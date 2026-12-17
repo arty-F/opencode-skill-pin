@@ -26,4 +26,20 @@ export class Store {
         } while (after);
         return result;
     }
+    async snapshot(sessionID) {
+        const value = await this.storage.get(this.snapshotKey(sessionID));
+        if (!record(value) ||
+            typeof value.epoch !== "string" ||
+            typeof value.text !== "string" ||
+            !Array.isArray(value.skills) ||
+            !value.skills.every((skill) => record(skill) && typeof skill.id === "string" && typeof skill.content === "string"))
+            return;
+        return value;
+    }
+    async freeze(sessionID, snapshot) {
+        await this.storage.set(this.snapshotKey(sessionID), snapshot);
+    }
+    snapshotKey(sessionID) {
+        return `v1/session/${encodeURIComponent(sessionID)}/snapshot`;
+    }
 }

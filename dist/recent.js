@@ -5,35 +5,38 @@ const clip = (value) => {
     const chars = Array.from(value);
     return chars.length <= 1250 ? value : `${chars.slice(0, 1250).join("")}\n[truncated]`;
 };
-export function recentText(message) {
+function lines(message) {
     switch (message.type) {
         case "user":
             return [
-                ...(message.skills ?? []).flatMap((skill) => skill.text === undefined ? [] : [`[Skill activated: ${skill.name}]\n${skill.text}`]),
-                `[User]: ${message.text}`,
-                ...(message.files ?? []).map((file) => `[Attached ${file.mime}: ${file.name ?? (file.source.type === "uri" ? file.source.uri : "inline attachment")}]`),
-            ].join("\n");
+                ...(message.skills ?? []).flatMap((skill) => skill.text === undefined
+                    ? []
+                    : [{ text: `[Skill activated: ${skill.name}]\n${skill.text}`, skill: skill.id }]),
+                { text: `[User]: ${message.text}` },
+                ...(message.files ?? []).map((file) => ({
+                    text: `[Attached ${file.mime}: ${file.name ?? (file.source.type === "uri" ? file.source.uri : "inline attachment")}]`,
+                })),
+            ];
         case "skill":
-            return `[Skill activated: ${message.name}]\n${message.text}`;
+            return [{ text: `[Skill activated: ${message.name}]\n${message.text}`, skill: message.skill }];
         case "synthetic":
-            return `[Synthetic context]: ${message.text}`;
+            return [{ text: `[Synthetic context]: ${message.text}` }];
         case "location-switched":
-            return `[User]: The working directory has been changed to ${message.location.directory}.`;
+            return [{ text: `[User]: The working directory has been changed to ${message.location.directory}.` }];
         case "shell":
             return message.metadata?.background === true
-                ? ""
-                : `[Shell]: ${message.command}\n${clip(message.output?.output ?? "")}`;
+                ? [{ text: "" }]
+                : [{ text: `[Shell]: ${message.command}\n${clip(message.output?.output ?? "")}` }];
         case "assistant":
-            return message.content
-                .flatMap((part) => {
+            return message.content.flatMap((part) => {
                 if (part.type === "text")
-                    return [`[Assistant]: ${part.text}`];
+                    return [{ text: `[Assistant]: ${part.text}` }];
                 if (part.type === "reasoning")
                     return [];
                 const input = typeof part.state.input === "string" ? part.state.input : JSON.stringify(part.state.input);
-                const call = `[Assistant tool call]: ${part.name}(${input})`;
+                const call = { text: `[Assistant tool call]: ${part.name}(${input})` };
                 if (part.state.status === "error")
-                    return [call, `[Tool error]: ${part.state.error.message}`];
+                    return [call, { text: `[Tool error]: ${part.state.error.message}` }];
                 if (part.state.status !== "completed")
                     return [call];
                 const output = part.state.content
@@ -41,29 +44,38 @@ export function recentText(message) {
                     ? item.text
                     : `[Attached ${item.mime}${item.name === undefined ? "" : `: ${item.name}`}]`)
                     .join("\n");
-                return [call, `[Tool result]: ${clip(output)}`];
-            })
-                .join("\n");
+                const skill = part.name === "skill" && record(part.state.input) && typeof part.state.input.id === "string"
+                    ? part.state.input.id
+                    : undefined;
+                return [call, { text: `[Tool result]: ${clip(output)}`, skill }];
+            });
         default:
-            return "";
+            return [];
     }
 }
+export const recentText = (message) => lines(message)
+    .map((line) => line.text)
+    .join("\n");
 function span(message) {
-    const text = recentText(message);
+    const parts = lines(message);
+    const text = parts.map((line) => line.text).join("\n");
     if (!text)
         return;
-    let prefix = 0;
-    let replacement = "";
-    if (message.type === "user") {
-        const skills = (message.skills ?? []).filter((skill) => skill.text !== undefined);
-        prefix = skills.reduce((sum, skill) => sum + `[Skill activated: ${skill.name}]\n${skill.text}\n`.length, 0);
-        replacement = skills.map((skill) => `${confirmation(skill.id)}\n`).join("");
+    const edits = [];
+    let offset = 0;
+    for (const line of parts) {
+        if (line.skill !== undefined) {
+            const edit = { start: offset, end: offset + line.text.length, skill: line.skill };
+            if (message.type === "user")
+                edits.push({ ...edit, end: edit.end + 1, text: `${confirmation(line.skill)}\n` });
+            else if (message.type === "skill")
+                edits.push({ ...edit, text: confirmation(line.skill) });
+            else
+                edits.push({ ...edit, text: `[Tool result]: ${confirmation(line.skill)}` });
+        }
+        offset += line.text.length + 1;
     }
-    else if (message.type === "skill") {
-        prefix = text.length;
-        replacement = confirmation(message.skill);
-    }
-    return { id: message.id, length: text.length, hash: hash(text), prefix, replacement };
+    return { id: message.id, length: text.length, hash: hash(text), prefix: 0, replacement: "", edits };
 }
 function isSpan(value) {
     return (record(value) &&
@@ -71,7 +83,8 @@ function isSpan(value) {
         typeof value.hash === "string" &&
         typeof value.length === "number" &&
         typeof value.prefix === "number" &&
-        typeof value.replacement === "string");
+        typeof value.replacement === "string" &&
+        (value.edits === undefined || Array.isArray(value.edits)));
 }
 export class RecentJournal {
     storage;
@@ -82,7 +95,8 @@ export class RecentJournal {
         const value = await this.storage.get(this.key(sessionID));
         return Array.isArray(value) ? value.filter(isSpan) : [];
     }
-    clean(recent, keepID, spans) {
+    /** Replace generated copies of skills that the current epoch pins with confirmations. */
+    clean(recent, keepID, spans, pinned) {
         if (typeof keepID !== "string")
             return recent;
         const start = spans.findIndex((item) => item.id === keepID);
@@ -95,8 +109,10 @@ export class RecentJournal {
             // Never guess at boundaries or strip skill-looking text authored by the user.
             if (hash(text) !== item.hash)
                 break;
-            if (item.prefix)
-                edits.push({ start: offset, end: offset + item.prefix, text: item.replacement });
+            const own = item.edits ?? (item.prefix ? [{ start: 0, end: item.prefix, text: item.replacement }] : []);
+            for (const edit of own)
+                if (edit.skill === undefined || pinned.has(edit.skill))
+                    edits.push({ start: offset + edit.start, end: offset + edit.end, text: edit.text });
             offset += item.length;
             if (offset === recent.length)
                 break;

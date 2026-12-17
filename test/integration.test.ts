@@ -13,6 +13,15 @@ function pinned(request: Captured, body = ALPHA) {
   expect(systemText(request).indexOf(AGENTS)).toBeLessThan(systemText(request).indexOf("<pinned_skills>"))
 }
 
+/** Within an epoch every request must only append to the previous one, or the prompt cache is lost. */
+function extends_(before: Captured, after: Captured) {
+  expect(JSON.stringify(after.body.tools ?? null)).toBe(JSON.stringify(before.body.tools ?? null))
+  expect(after.body.messages.slice(0, before.body.messages.length)).toEqual(before.body.messages)
+}
+function cacheSafe(requests: Captured[]) {
+  for (let i = 1; i < requests.length; i++) extends_(requests[i - 1], requests[i])
+}
+
 function validToolPairs(request: Captured) {
   const calls = new Set(
     request.body.messages.flatMap((message) => (message.tool_calls ?? []).map((call) => call.id)),
@@ -22,24 +31,30 @@ function validToolPairs(request: Captured) {
   expect(new Set(results.map((result) => result.tool_call_id)).size).toBe(results.length)
 }
 
-test("standard skill activation pins the full text on the tool continuation", async () => {
+test("a tool activation keeps the full text in history and is pinned from the next checkpoint", async () => {
   const h = await harness()
   try {
     const session = await h.create()
+    await h.prompt(session.id, "An earlier exchange to retain a recent tail.")
     h.provider.enqueue(session.id, { calls: [{ name: "skill", input: { id: "alpha" } }] })
     await h.prompt(session.id, "Use alpha.")
     const requests = h.provider.primary(session.id)
-    expect(requests.length).toBe(2)
-    expect(systemText(requests[0])).not.toContain(ALPHA)
-    expect(systemText(requests[1])).toContain(ALPHA)
-    expect(systemText(requests[1])).toContain(AGENTS)
-    expect(historyText(requests[1])).not.toContain(ALPHA)
-    expect(historyText(requests[1])).toContain('Skill "alpha" activated.')
-    pinned(requests[1])
-    validToolPairs(requests[1])
-    expect(systemText(requests[1])).toContain("reference.txt")
-    expect(systemText(requests[1])).toContain(h.skillFile("alpha").replace(/[\\/]SKILL.md$/, ""))
-    expect(JSON.stringify(requests[1].body)).not.toContain("SUPPORTING_FILE_CONTENT_MUST_NOT_BE_LOADED")
+    expect(requests.length).toBe(3)
+    expect(systemText(requests[2])).not.toContain("<pinned_skills>")
+    expect(historyText(requests[2])).toContain(ALPHA)
+    cacheSafe(requests)
+    validToolPairs(requests[2])
+    await h.compact(session.id)
+    const compaction = h.provider.requests.find((request) => request.kind === "compaction")!
+    extends_(requests[2], compaction)
+    await h.prompt(session.id, "Continue after the checkpoint.")
+    const request = h.provider.primary(session.id).at(-1)!
+    pinned(request)
+    expect(historyText(request)).toContain('Skill "alpha" activated.')
+    validToolPairs(request)
+    expect(systemText(request)).toContain("reference.txt")
+    expect(systemText(request)).toContain(h.skillFile("alpha").replace(/[\\/]SKILL.md$/, ""))
+    expect(JSON.stringify(request.body)).not.toContain("SUPPORTING_FILE_CONTENT_MUST_NOT_BE_LOADED")
   } finally {
     await h.close()
   }
@@ -76,6 +91,9 @@ test("activation does not depend on the skill tool's result shape", async () => 
     try {
       h.provider.enqueue(session.id, { calls: [{ name: "skill", input: { id: "alpha" } }] })
       await h.prompt(session.id, "Use alpha.")
+      expect(historyText(h.provider.primary(session.id).at(-1)!)).toContain("REPLACEMENT_RESULT_BEGIN")
+      await h.compact(session.id)
+      await h.prompt(session.id, "Continue.")
       const request = h.provider.primary(session.id).at(-1)!
       pinned(request)
       expect(JSON.stringify(request.body)).not.toContain("REPLACEMENT_RESULT_BEGIN")
@@ -88,7 +106,7 @@ test("activation does not depend on the skill tool's result shape", async () => 
   }
 })
 
-test("parallel/repeated activations are deduplicated through a long tool-only continuation", async () => {
+test("parallel/repeated activations keep the prefix stable and are pinned once", async () => {
   const h = await harness()
   try {
     const session = await h.create()
@@ -108,38 +126,42 @@ test("parallel/repeated activations are deduplicated through a long tool-only co
     await h.prompt(session.id, "Run the fixture.")
     const requests = h.provider.primary(session.id)
     expect(requests).toHaveLength(5)
-    for (const request of requests.slice(1)) {
-      pinned(request)
-      pinned(request, BETA)
-      validToolPairs(request)
-    }
+    cacheSafe(requests)
+    for (const request of requests) expect(systemText(request)).not.toContain("<pinned_skills>")
+    for (const request of requests.slice(1)) validToolPairs(request)
+    await h.compact(session.id)
+    await h.prompt(session.id, "Continue.")
+    const request = h.provider.primary(session.id).at(-1)!
+    pinned(request)
+    pinned(request, BETA)
+    validToolPairs(request)
   } finally {
     await h.close()
   }
 })
 
-test("two actual compactions and a reopened persistent host retain tool activations", async () => {
+test("an @skill in the first message is pinned at once and stays stable through tool steps", async () => {
   const h = await harness()
   try {
     const session = await h.create()
-    h.provider.enqueue(session.id, { calls: [{ name: "skill", input: { id: "alpha" } }] })
-    await h.prompt(session.id, "Activate alpha.")
-    for (let i = 0; i < 2; i++) {
-      await h.prompt(session.id, `Keep working ${i}.`)
-      await h.compact(session.id)
-      await h.prompt(session.id, `Continue after checkpoint ${i}.`)
-      pinned(h.provider.primary(session.id).at(-1)!)
-    }
-    expect(h.provider.requests.filter((request) => request.kind === "compaction")).toHaveLength(2)
-    await h.restart()
-    await h.prompt(session.id, "Resume the existing session.")
-    pinned(h.provider.primary(session.id).at(-1)!)
+    h.provider.enqueue(
+      session.id,
+      { calls: [{ name: "skill", input: { id: "alpha" } }] },
+      { calls: [{ name: "fixture_tick", input: {} }] },
+    )
+    await h.prompt(session.id, "Apply @alpha.", [{ id: "alpha" }])
+    const requests = h.provider.primary(session.id)
+    expect(requests).toHaveLength(3)
+    for (const request of requests) pinned(request)
+    cacheSafe(requests)
+    // Reloading an unchanged pinned skill is shortened when its result is stored.
+    expect(count(historyText(requests[2]), 'Skill "alpha" activated.')).toBe(2)
   } finally {
     await h.close()
   }
 })
 
-test("native @skill is pinned in the first request and removed from retained checkpoint text", async () => {
+test("a mid-epoch @skill is pinned after compaction and removed from retained checkpoint text", async () => {
   const h = await harness()
   try {
     const session = await h.create()
@@ -149,7 +171,10 @@ test("native @skill is pinned in the first request and removed from retained che
       "Apply @alpha and keep my exact text: <skill_content>ordinary quotation</skill_content>.",
       [{ id: "alpha" }, { id: "alpha" }],
     )
-    pinned(h.provider.primary(session.id).at(-1)!)
+    const requests = h.provider.primary(session.id)
+    cacheSafe(requests)
+    expect(systemText(requests.at(-1)!)).not.toContain("<pinned_skills>")
+    expect(historyText(requests.at(-1)!)).toContain(ALPHA)
     await h.compact(session.id)
     const checkpoint = (await h.host.sessions.context({ sessionID: session.id })).find(
       (message) => message.type === "compaction",
@@ -162,10 +187,11 @@ test("native @skill is pinned in the first request and removed from retained che
     pinned(request)
     expect(historyText(request)).toContain("<skill_content>ordinary quotation</skill_content>")
     await h.compact(session.id)
+    const second = h.provider.requests.filter((request) => request.kind === "compaction").at(-1)!
+    extends_(request, second)
+    expect(historyText(second)).not.toContain(ALPHA)
     await h.prompt(session.id, "Continue after the second compact.")
     pinned(h.provider.primary(session.id).at(-1)!)
-    for (const compact of h.provider.requests.filter((request) => request.kind === "compaction"))
-      expect(historyText(compact)).not.toContain(ALPHA)
   } finally {
     await h.close()
   }
@@ -189,26 +215,37 @@ test("a user quotation identical to a skill remains intact before and after comp
   }
 })
 
-test("filesystem updates appear on the next tool continuation after native catalog refresh", async () => {
+test("skill file edits do not change the current epoch's prompt and apply after compaction", async () => {
   const h = await harness()
   try {
     const session = await h.create()
+    await h.prompt(session.id, "Apply @alpha.", [{ id: "alpha" }])
     const updated = "UPDATED_ALPHA_BEGIN\nUse the new complete instructions.\nUPDATED_ALPHA_END"
-    h.tick(() => h.updateSkill("alpha", updated))
+    h.tick(async () => {
+      await h.updateSkill("alpha", updated)
+      await writeFile(path.join(path.dirname(h.skillFile("alpha")), "added.txt"), "new supporting file")
+    })
     h.provider.enqueue(
       session.id,
-      { calls: [{ name: "skill", input: { id: "alpha" } }] },
       { calls: [{ name: "fixture_tick", input: {} }] },
       { calls: [{ name: "skill", input: { id: "alpha" } }] },
     )
     await h.prompt(session.id, "Run the update sequence.")
     const requests = h.provider.primary(session.id)
     expect(requests).toHaveLength(4)
-    pinned(requests[1])
-    for (const request of requests.slice(2)) {
-      pinned(request, updated)
-      expect(JSON.stringify(request.body)).not.toContain(ALPHA)
+    cacheSafe(requests)
+    for (const request of requests) {
+      expect(count(systemText(request), ALPHA)).toBe(1)
+      expect(systemText(request)).not.toContain("added.txt")
     }
+    // An explicit reload after the edit shows the new text, because the pinned copy is older.
+    expect(historyText(requests[3])).toContain(updated)
+    await h.compact(session.id)
+    await h.prompt(session.id, "Continue.")
+    const request = h.provider.primary(session.id).at(-1)!
+    pinned(request, updated)
+    expect(systemText(request)).toContain("added.txt")
+    expect(JSON.stringify(request.body)).not.toContain(ALPHA)
   } finally {
     await h.close()
   }
@@ -249,29 +286,41 @@ test("failed tool activations are not pinned; explicit @skill follows native use
       ],
     })
     await h.prompt(session.id, "Try denied and missing skills.")
+    await h.compact(session.id)
+    await h.prompt(session.id, "Continue.")
     for (const request of h.provider.primary(session.id)) expect(systemText(request)).not.toContain(ALPHA)
     await h.prompt(session.id, "Explicitly attach @alpha.", [{ id: "alpha" }])
+    await h.compact(session.id)
+    await h.prompt(session.id, "Continue with alpha.")
     pinned(h.provider.primary(session.id).at(-1)!)
   } finally {
     await h.close()
   }
 })
 
-test("current deny rules suspend model-activated pins without forgetting their IDs", async () => {
+test("deny rules for model-activated pins apply at the next checkpoint without forgetting IDs", async () => {
   const h = await harness()
   try {
     const session = await h.create()
     h.provider.enqueue(session.id, { calls: [{ name: "skill", input: { id: "alpha" } }] })
     await h.prompt(session.id, "Activate alpha.")
+    await h.compact(session.id)
+    await h.prompt(session.id, "Continue pinned.")
+    const before = h.provider.primary(session.id).at(-1)!
+    pinned(before)
     await h.host.sessions.update({
       sessionID: session.id,
       permissions: [{ action: "skill", resource: "alpha", effect: "deny" }],
     })
     await h.prompt(session.id, "Continue with deny.")
+    extends_(before, h.provider.primary(session.id).at(-1)!)
+    await h.compact(session.id)
+    await h.prompt(session.id, "Continue after the denied checkpoint.")
     expect(systemText(h.provider.primary(session.id).at(-1)!)).not.toContain(ALPHA)
     await h.host.sessions.update({ sessionID: session.id, permissions: [] })
+    await h.compact(session.id)
     await h.prompt(session.id, "Continue after restoring permission.")
-    pinned(h.provider.primary(session.id).at(-1)!)
+    expect(count(systemText(h.provider.primary(session.id).at(-1)!), ALPHA)).toBe(1)
   } finally {
     await h.close()
   }
@@ -298,7 +347,7 @@ test("automatic compaction before the first working request cannot lose a new @s
   }
 })
 
-test("effective registry overrides, unavailable skills, and virtual paths are resolved on each request", async () => {
+test("registry overrides, unavailable skills, and virtual paths are resolved at each checkpoint", async () => {
   const h = await harness()
   try {
     const session = await h.create()
@@ -313,17 +362,24 @@ test("effective registry overrides, unavailable skills, and virtual paths are re
         skill.path = Skill.Info.fields.path.make(virtual)
       }),
     )
+    await h.prompt(session.id, "Continue within the epoch.")
+    pinned(h.provider.primary(session.id).at(-1)!)
+    cacheSafe(h.provider.primary(session.id))
+    await h.compact(session.id)
     await h.prompt(session.id, "Continue with the override.")
-    pinned(h.provider.primary(session.id).at(-1)!, replacement)
-    expect(systemText(h.provider.primary(session.id).at(-1)!)).toContain(path.dirname(virtual))
-    expect(systemText(h.provider.primary(session.id).at(-1)!)).not.toContain("reference.txt")
-    expect(systemText(h.provider.primary(session.id).at(-1)!)).not.toContain(ALPHA)
+    const overridden = h.provider.primary(session.id).at(-1)!
+    pinned(overridden, replacement)
+    expect(systemText(overridden)).toContain(path.dirname(virtual))
+    expect(systemText(overridden)).not.toContain("reference.txt")
+    expect(systemText(overridden)).not.toContain(ALPHA)
     const removal = await h.ctx.skill.transform((editor) => editor.remove("alpha"))
+    await h.compact(session.id)
     await h.prompt(session.id, "Continue while unavailable.")
     expect(systemText(h.provider.primary(session.id).at(-1)!)).not.toContain(replacement)
     expect(systemText(h.provider.primary(session.id).at(-1)!)).not.toContain(ALPHA)
     await removal.dispose()
     await override.dispose()
+    await h.compact(session.id)
     await h.prompt(session.id, "Continue with the original definition.")
     pinned(h.provider.primary(session.id).at(-1)!)
   } finally {
@@ -331,19 +387,21 @@ test("effective registry overrides, unavailable skills, and virtual paths are re
   }
 })
 
-test("long skills are pinned in full before native tool-output truncation", async () => {
+test("long skills are pinned in full after the next checkpoint", async () => {
   const h = await harness()
   try {
     const large = `LARGE_SKILL_BEGIN\n${"Every detailed instruction must survive.\n".repeat(3000)}LARGE_SKILL_END`
     await h.writeSkill("large", large)
     const session = await h.create()
+    await h.prompt(session.id, "An earlier exchange to retain a recent tail.")
     h.provider.enqueue(session.id, { calls: [{ name: "skill", input: { id: "large" } }] })
     await h.prompt(session.id, "Activate the long skill.")
+    await h.compact(session.id)
+    await h.prompt(session.id, "Continue.")
     const request = h.provider.primary(session.id).at(-1)!
     pinned(request, large)
     expect(historyText(request)).toContain('Skill "large" activated.')
     expect(historyText(request)).not.toContain("LARGE_SKILL_BEGIN")
-    expect(historyText(request)).not.toContain("truncated")
   } finally {
     await h.close()
   }
@@ -367,16 +425,21 @@ test("native project source precedence and hidden descriptions retain normal dis
     expect(first).not.toContain(ALPHA)
     expect(first).not.toContain(BETA)
     await h.prompt(session.id, "Explicitly attach @alpha.", [{ id: "alpha" }])
+    await h.compact(session.id)
+    await h.prompt(session.id, "Continue with alpha.")
     pinned(h.provider.primary(session.id).at(-1)!)
     expect(JSON.stringify(h.provider.primary(session.id).at(-1)!.body)).not.toContain(
       "LOWER_PRECEDENCE_GLOBAL_BODY",
     )
     await h.updateSkill("alpha", "LOWER_PRECEDENCE_GLOBAL_BODY", () => rm(h.skillFile("alpha")))
+    await h.compact(session.id)
     await h.prompt(session.id, "Use the remaining global definition.")
     pinned(h.provider.primary(session.id).at(-1)!, "LOWER_PRECEDENCE_GLOBAL_BODY")
     expect(systemText(h.provider.primary(session.id).at(-1)!)).toContain(global)
     expect(systemText(h.provider.primary(session.id).at(-1)!)).not.toContain(ALPHA)
     await h.prompt(session.id, "Explicitly attach @hidden.", [{ id: "hidden" }])
+    await h.compact(session.id)
+    await h.prompt(session.id, "Continue with hidden.")
     pinned(h.provider.primary(session.id).at(-1)!, "HIDDEN_COMPLETE_RULE")
   } finally {
     await h.close()

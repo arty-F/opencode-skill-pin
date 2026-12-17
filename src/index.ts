@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin"
-import type { Request } from "./types.js"
+import type { History, Request } from "./types.js"
 import { confirmation, record } from "./types.js"
-import { Store } from "./store.js"
+import { Store, type Snapshot } from "./store.js"
 import { RecentJournal, type AdmittedUser } from "./recent.js"
 import { denied, renderSkill } from "./skills.js"
 
@@ -20,8 +20,9 @@ export default Plugin.define({
       })
     }
 
-    // Pinning depends only on a completed skill call. The result shape changes between
-    // OpenCode releases, so it is used only to remove the duplicate copy from history.
+    // Pinning depends only on a completed skill call. A skill activated mid-epoch keeps its full
+    // result in history until the next checkpoint pins it; only a reload of a skill that this epoch
+    // already pins with the same text is shortened. Either way the stored result never changes later.
     let warned = false
     await ctx.tool.hook("execute.after", async (event) => {
       if (
@@ -31,8 +32,13 @@ export default Plugin.define({
         typeof event.input.id !== "string"
       )
         return
-      await store.activate(event.sessionID, event.input.id, "tool")
-      const text = confirmation(event.input.id)
+      const id = event.input.id
+      await store.activate(event.sessionID, id, "tool")
+      const frozen = (await store.snapshot(event.sessionID))?.skills.find((skill) => skill.id === id)
+      if (!frozen) return
+      const current = (await ctx.skill.list()).data.find((skill) => skill.id === id)
+      if (current?.content !== frozen.content) return
+      const text = confirmation(id)
       const loaded = contentText(event.result.content)
       const output = replaceText(event.result.output, loaded, text)
       event.result = { ...event.result, content: text, output }
@@ -88,7 +94,52 @@ export default Plugin.define({
       if (!controller.signal.aborted) console.error("opencode-skill-pin: admission events stopped", error)
     })
 
-    const prepare = (event: Request, inject: boolean) =>
+    // The pinned block precedes the whole history in the prompt cache, so it is rendered once per
+    // epoch (session start or checkpoint) and replayed verbatim until the next checkpoint. Skill
+    // edits, new activations, and permission changes take effect when the cache resets anyway.
+    const freeze = async (event: Request, history: History): Promise<Snapshot> => {
+      const epoch =
+        history.find((message) => message.type === "compaction" && message.status === "completed")?.id ??
+        "root"
+      const previous = await store.snapshot(event.sessionID)
+      if (previous?.epoch === epoch) return previous
+      const [active, catalog, agent, session] = await Promise.all([
+        store.active(event.sessionID),
+        ctx.skill.list(),
+        ctx.agent.get({ agentID: event.agent }),
+        ctx.session.get({ sessionID: event.sessionID }),
+      ])
+      const rules = [...agent.data.permissions, ...(session.permissions ?? [])]
+      const available = new Map(catalog.data.map((skill) => [skill.id, skill]))
+      const order = new Set([
+        ...(previous?.skills.map((skill) => skill.id) ?? []),
+        ...[...active.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+      ])
+      const skills: Snapshot["skills"] = []
+      const blocks: string[] = []
+      for (const id of order) {
+        const activation = active.get(id)
+        const skill = available.get(id)
+        if (!activation || !skill || (!activation.explicit && denied(id, rules))) continue
+        skills.push({ id, content: skill.content })
+        blocks.push(await renderSkill(skill))
+      }
+      const text = blocks.length
+        ? [
+            "<pinned_skills>",
+            "These skills are already activated for this session. Follow their full instructions below. Reload only to explicitly reactivate a skill; compaction does not remove these instructions.",
+            ...blocks,
+            "</pinned_skills>",
+          ].join("\n\n")
+        : ""
+      const snapshot = { epoch, skills, text }
+      await store.freeze(event.sessionID, snapshot)
+      return snapshot
+    }
+
+    // Every request of an epoch, including compaction and keep-alive requests, gets the same system
+    // block and the same rewrite of each history message, so the provider's prompt cache stays valid.
+    const prepare = (event: Request) =>
       serialized(event.sessionID, async () => {
         const history = await ctx.session.context({ sessionID: event.sessionID })
         const source = new Map(history.map((message) => [message.id, message]))
@@ -102,6 +153,13 @@ export default Plugin.define({
           }
         }
 
+        const snapshot = await freeze(event, history)
+        const frozen = new Map(snapshot.skills.map((skill) => [skill.id, skill.content.trim()]))
+        const pinned = (id: string, text: string) => {
+          const content = frozen.get(id)
+          return content !== undefined && text.includes(content)
+        }
+
         event.messages = event.messages.map((message) => {
           const original = message.id ? source.get(message.id) : undefined
           if (!original) return message
@@ -109,11 +167,13 @@ export default Plugin.define({
             const loaded = (original.skills ?? []).filter((skill) => skill.text !== undefined)
             return mapText(message, (text, index) => {
               const skill = loaded[index]
-              return skill && text === skill.text ? confirmation(skill.id) : text
+              return skill && text === skill.text && pinned(skill.id, text) ? confirmation(skill.id) : text
             })
           }
           if (original.type === "skill") {
-            return mapText(message, (text) => (text === original.text ? confirmation(original.skill) : text))
+            return mapText(message, (text) =>
+              text === original.text && pinned(original.skill, text) ? confirmation(original.skill) : text,
+            )
           }
           if (
             original.type === "compaction" &&
@@ -121,7 +181,7 @@ export default Plugin.define({
             typeof original.metadata?.recent === "string"
           ) {
             const recent = original.metadata.recent
-            const cleaned = journal.clean(recent, original.metadata.keepID, spans)
+            const cleaned = journal.clean(recent, original.metadata.keepID, spans, new Set(frozen.keys()))
             if (cleaned === recent) return message
             const suffix = `<recent-context>\n${recent}\n</recent-context>\n</conversation-checkpoint>`
             return mapText(message, (text) =>
@@ -135,38 +195,14 @@ export default Plugin.define({
         })
 
         await journal.remember(event.sessionID, history, spans)
-        if (!inject) return
-        const active = await store.active(event.sessionID)
-        if (!active.size) return
-        const [catalog, agent, session] = await Promise.all([
-          ctx.skill.list(),
-          ctx.agent.get({ agentID: event.agent }),
-          ctx.session.get({ sessionID: event.sessionID }),
-        ])
-        const rules = [...agent.data.permissions, ...(session.permissions ?? [])]
-        const blocks: string[] = []
-        for (const skill of [...catalog.data].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
-          const activation = active.get(skill.id)
-          if (!activation || (!activation.explicit && denied(skill.id, rules))) continue
-          blocks.push(await renderSkill(skill))
-        }
-        if (blocks.length)
-          event.system.push({
-            type: "text",
-            text: [
-              "<pinned_skills>",
-              "These skills are already activated for this session. Follow their full instructions below. Reload only to explicitly reactivate a skill; compaction does not remove these instructions.",
-              ...blocks,
-              "</pinned_skills>",
-            ].join("\n\n"),
-          })
+        if (snapshot.text) event.system.push({ type: "text", text: snapshot.text })
       })
 
-    await ctx.session.hook("context", (event) => prepare(event, true))
-    await ctx.session.hook("generate", (event) => prepare(event, true))
-    // Capture activations before a checkpoint can hide their original messages. Summary
-    // requests need confirmations, not another copy of the pinned instruction bodies.
-    await ctx.session.hook("compaction", (event) => prepare(event, false))
+    await ctx.session.hook("context", prepare)
+    await ctx.session.hook("generate", prepare)
+    // Compaction requests share the epoch's cached prefix, so they get the same block. They also
+    // record activations before the checkpoint hides the messages that carried them.
+    await ctx.session.hook("compaction", prepare)
 
     return async () => {
       controller.abort()

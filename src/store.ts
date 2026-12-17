@@ -1,6 +1,9 @@
 import type { Context } from "./types.js"
 import { record } from "./types.js"
 
+/** Pinned skills frozen for one context epoch: from session start or a checkpoint to the next one. */
+export type Snapshot = { epoch: string; skills: { id: string; content: string }[]; text: string }
+
 export class Store {
   constructor(private readonly storage: Context["storage"]) {}
 
@@ -26,5 +29,28 @@ export class Store {
       after = page.next
     } while (after)
     return result
+  }
+
+  async snapshot(sessionID: string): Promise<Snapshot | undefined> {
+    const value = await this.storage.get(this.snapshotKey(sessionID))
+    if (
+      !record(value) ||
+      typeof value.epoch !== "string" ||
+      typeof value.text !== "string" ||
+      !Array.isArray(value.skills) ||
+      !value.skills.every(
+        (skill) => record(skill) && typeof skill.id === "string" && typeof skill.content === "string",
+      )
+    )
+      return
+    return value as Snapshot
+  }
+
+  async freeze(sessionID: string, snapshot: Snapshot) {
+    await this.storage.set(this.snapshotKey(sessionID), snapshot)
+  }
+
+  private snapshotKey(sessionID: string) {
+    return `v1/session/${encodeURIComponent(sessionID)}/snapshot`
   }
 }
