@@ -1,7 +1,7 @@
 # OpenCode Skill Pin
 
 Keep activated skills in a **separate system block**, intact across compaction
-and session restarts. For **OpenCode 2.5.1** (also tested with 2.3.2).
+and session restarts. For **OpenCode 2.5.1 – 2.6.4** (also tested with 2.3.2).
 
 ## Context layout
 
@@ -58,7 +58,7 @@ Activate skills normally.
 
 For global installation: `opencode plugin add github:arty-F/opencode-skill-pin`.
 
-**Scope:** verified with 2.3.2 and 2.5.1 summary compaction. Install before activation;
+**Scope:** verified with 2.3.2, 2.5.1 and 2.6.4 summary compaction. Install before activation;
 previously lost activations cannot be recovered. Pins consume context space.
 In a frozen session, skills longer than OpenCode's tool output limit (2000 lines /
 50 KB) are truncated in history until the next compaction pins them in full.
